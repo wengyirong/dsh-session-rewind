@@ -1,0 +1,3 @@
+- insert:
+    - id: session-rewind
+      name: '@wengyirong/dsh-session-rewind'

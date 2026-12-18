@@ -1,0 +1,29 @@
+{
+  "name": "@wengyirong/dsh-session-rewind",
+  "version": "1.0.0",
+  "description": "In-place edit and resend of a user message in the current DSH session: rewind to before that input and prompt again, without a fork.",
+  "license": "MIT",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wengyirong/dsh-session-rewind.git"
+  },
+  "homepage": "https://github.com/wengyirong/dsh-session-rewind#readme",
+  "keywords": ["dsh-plugin", "deepseek-harness", "rewind", "edit", "resend"],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg", "README.md", "LICENSE"],
+  "engines": { "dsh": "^0.3.0-rc.4" },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+    }
+  }
+}
