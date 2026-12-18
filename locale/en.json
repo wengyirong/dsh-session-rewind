@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Edit and resend a message",
+    "description": "Rewind the current session to before a user message and resend its edited text in place.",
+    "detail": "docs/DETAIL.md"
+  }
+}
