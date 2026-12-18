@@ -1,7 +1,0 @@
-{
-  "meta": {
-    "title": "编辑并重发消息",
-    "description": "回退到某条用户输入之前，并在原会话重发修改后的内容。",
-    "detail": "docs/DETAIL.md"
-  }
-}
