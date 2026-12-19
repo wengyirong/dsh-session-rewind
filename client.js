@@ -1,20 +1,21 @@
 /**
  * session-rewind client entry: a "修改并重发" action on every durable user
  * message row. It opens an editor prefilled with that message's text; on
- * submit it asks the host to rewind the session to just before that input
- * (dropping it and everything after it), then sends the edited text again
- * through the ordinary Session prompt API, in the same session.
+ * submit it builds on the harness's own session-fork capability: branch the
+ * session at the previous assistant reply of that input, send the edited text
+ * as the new branch's prompt, switch the view to the branch, and archive the
+ * source session so the branch replaces the current session.
  *
  * The component asks for nothing beyond the `slots`, `sessions` services and
  * React/ReactDOM (the same modules official client plugins require). The
- * request goes to the harness web server via the same relative-URL resolution
- * official client plugins use (no Origin is sent by the renderer, which the
- * host's loopback admission accepts).
+ * fork-point lookup goes to the harness web server via the same relative-URL
+ * resolution official client plugins use (no Origin is sent by the renderer,
+ * which the host's loopback admission accepts).
  */
 (function () {
   'use strict'
   window.__ModuleLoader__.load({
-    id: '@wengyirong/dsh-session-rewind',
+    id: '@local/session-rewind',
     factory(require) {
       const React = require('react')
       const ReactDOM = require('react-dom')
@@ -37,39 +38,6 @@
         } catch {
           return logical
         }
-      }
-
-      /**
-       * Drop the events a rewind shadowed from the conversation's own event
-       * window so the on-screen transcript ends before the edited input too.
-       *
-       * The chat transcript is assembled from append-origin events only, so a
-       * surface replacement changes the model context but leaves the rendered
-       * rows alone. Rebasing the window at the rewind boundary (the binding's
-       * own event source) makes the conversation view rebuild as if the
-       * discarded span had never been appended. The durable log stays intact.
-       *
-       * @param source The Session binding's event source.
-       * @returns whether the window was changed.
-       */
-      function trimWithRanges(source, ranges) {
-        if (source === undefined || typeof source.replace !== 'function') return false
-        if (!Array.isArray(ranges) || ranges.length === 0) return false
-        const snapshot = source.getSnapshot()
-        const entries = snapshot.entries
-        // The host knows every span a rewind marker ever shadowed in the whole
-        // durable log; drop those spans from the loaded window. This works for
-        // the initial page and for later appends alike.
-        const dropped = (seq) => ranges.some((range) => (
-          Array.isArray(range) && typeof range[0] === 'number' && seq >= range[0] && seq < range[1]
-        ))
-        const next = entries.filter((entry) => {
-          const seq = entry?.event?.seq
-          return typeof seq !== 'number' || !dropped(seq)
-        })
-        if (next.length === entries.length) return false
-        source.replace(next, snapshot.hasMore)
-        return true
       }
 
       const BUTTON_STYLE = {
@@ -207,7 +175,7 @@
                 h('h2', { style: DIALOG.title }, '修改并重新发送'),
               ),
               h('p', { style: DIALOG.description },
-                '将丢弃这条输入及其之后的全部对话（不可撤销），然后在原会话用修改后的内容重新提问。'),
+                '将基于这条输入之前的最后一次回复创建分支，并用修改后的内容重新发送；新分支会替换当前会话（原会话归档）。'),
               h('div', { style: DIALOG.body },
                 h('textarea', {
                   ref: textarea,
@@ -228,7 +196,7 @@
                 h('button', {
                   type: 'button', disabled: !canSend, onClick: onSubmit,
                   style: Object.assign({}, DIALOG.primary, canSend ? {} : { opacity: 0.4, cursor: 'default' }),
-                }, pending ? '正在重新发送…' : '重新发送'),
+                }, pending ? '正在创建分支并发送…' : '重新发送'),
               ),
             ),
           ),
@@ -241,7 +209,7 @@
        * (the durable user message row); everything else comes from the slot
        * injection.
        */
-      function EditAndResend({ messageId, sessionId, request, resend, trim, originalText }) {
+      function EditAndResend({ messageId, sessionId, forkResend, originalText }) {
         // A ref guards the whole request -> resend span against a second click
         // before React re-renders the disabled buttons.
         const inFlight = React.useRef(false)
@@ -257,10 +225,6 @@
         const setEditing = editingState[1]
         const draft = draftState[0]
         const setDraft = draftState[1]
-
-        // Re-apply the view trim when this row appears after a reload or a
-        // session switch: a fresh event window brings the discarded events back.
-        React.useEffect(() => { trim(sessionId) }, [sessionId, trim])
 
         const openEditor = () => {
           if (inFlight.current) return
@@ -282,30 +246,19 @@
           setPending(true)
           setNotice(null)
           Promise.resolve()
-            .then(() => request(sessionId, messageId, text))
+            .then(() => forkResend(sessionId, messageId, text))
             .then(() => {
-              // Rewind landed on the host: let the transcript drop the
-              // discarded span, then submit the edited input like any prompt.
-              trim(sessionId)
-              return resend(sessionId, text)
-            })
-            .then((result) => {
-              if (result !== undefined && result !== null && result.ok === false) {
-                const code = result.error?.code ?? result.error?.message ?? 'unknown'
-                throw new Error('resend-failed:' + String(code))
-              }
               setEditing(false)
-              setNotice('已修改并重新发送')
+              setNotice('已在新分支中重新发送')
             })
             .catch((error) => {
               const message = String(error?.message ?? '')
               if (message.indexOf('resend-failed:') === 0) {
-                setNotice('已回退，但重发失败（' + message.slice('resend-failed:'.length) + '）；请在输入框手动重新发送。')
-                setEditing(false)
-              } else if (message.includes('busy')) {
-                setNotice('会话正在处理中，请稍后再试')
+                setNotice('已创建分支，但发送失败（' + message.slice('resend-failed:'.length) + '）；请在新会话输入框手动发送。')
+              } else if (message.includes('fork-unavailable')) {
+                setNotice('这条输入之前没有可用的回复，无法基于它创建分支')
               } else if (message.includes('message-not-found')) {
-                setNotice('该消息已不在当前对话中，可能已被变化，请刷新后重试')
+                setNotice('该消息已不在当前会话中，请刷新后重试')
               } else if (message.includes('not-a-user-message')) {
                 setNotice('只能修改用户自己发送的消息')
               } else if (message.includes('session-not-found')) {
@@ -313,7 +266,7 @@
               } else if (message.includes('not-trusted')) {
                 setNotice('请求来源未被允许')
               } else {
-                setNotice('修改重发失败，请稍后重试')
+                setNotice('创建分支并重发失败，请稍后重试')
               }
             })
             .then(() => {
@@ -328,8 +281,8 @@
           h('button', {
             type: 'button',
             disabled: isPending,
-            'aria-label': '修改并重发（回退到这条输入之前）',
-            title: '修改并重发（回退到这条输入之前）',
+            'aria-label': '修改并重发（基于上一个回复创建分支）',
+            title: '修改并重发（基于上一个回复创建分支）',
             'aria-haspopup': 'dialog',
             onClick: openEditor,
             style: isPending ? Object.assign({}, BUTTON_STYLE, BUTTON_DISABLED_STYLE) : BUTTON_STYLE,
@@ -349,78 +302,63 @@
       }
 
       function apply(ctx) {
-        // One trim subscription per live binding; re-armed when a reload or a
-        // session switch installs a new binding for the same session id.
-        // The drop ranges come from the host (computed over the whole durable
-        // log), because a loaded window alone may not contain every marker.
-        const watched = new Map()
-        const rangesBySession = new Map()
-        const pendingRanges = new Map()
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+        const clientService = (name) => {
+          try { return ctx.get?.(name) ?? ctx[name] } catch { return undefined }
+        }
 
-        const applyRanges = (sessionId) => {
-          const record = watched.get(sessionId)
-          const ranges = rangesBySession.get(sessionId)
-          if (record === undefined || ranges === undefined) return false
+        const requestForkPoint = (sessionId, messageId) => fetch(
+          resolveRequestUrl('/plugins/session-rewind/fork-point?sessionId=' + encodeURIComponent(sessionId)
+            + '&messageId=' + encodeURIComponent(messageId)),
+          { credentials: 'same-origin' },
+        ).then((response) => {
+          if (!response.ok) {
+            return response.json().catch(() => ({})).then((payload) => {
+              const error = new Error(payload?.error ?? `fork-point failed (${response.status})`)
+              throw error
+            })
+          }
+          return response.json()
+        })
+
+        /**
+         * Build on the harness's own fork capability: branch the session at
+         * the previous assistant reply of the edited input, send the edited
+         * text as the new branch's prompt, switch to the branch, and archive
+         * the source so the branch replaces the current session.
+         */
+        const forkResend = async (sessionId, messageId, text) => {
+          const point = await requestForkPoint(sessionId, messageId)
+          if (typeof point?.atSeq !== 'number') throw new Error('fork-unavailable')
+          const childId = await ctx.sessions.fork({ sessionId, atSeq: point.atSeq, increaseTitle: false })
+          let reference
           try {
-            return trimWithRanges(record.source, ranges)
+            reference = ctx.sessions.retain(childId, { source: 'controllerOperation' })
+            const binding = await reference.ready
+            const result = await binding.session.prompt([{ type: 'text', text }], 'queue')
+            if (result !== undefined && result !== null && result.ok === false) {
+              const code = result.error?.code ?? result.error?.message ?? 'unknown'
+              throw new Error('resend-failed:' + String(code))
+            }
           } catch (error) {
-            console.warn('[session-rewind] conversation trim failed:', error)
-            return false
+            try { reference?.release?.() } catch { /* already released */ }
+            throw error
           }
+          // Show the branch as the current conversation; the source is archived
+          // so the branch visibly takes its place in the sidebar.
+          const uiWorkspace = clientService('uiWorkspace')
+          if (uiWorkspace !== undefined && typeof uiWorkspace.openSession === 'function') {
+            try { uiWorkspace.openSession(childId) } catch (error) { console.warn('[session-rewind] open forked session failed:', error) }
+          }
+          const workspaces = clientService('workspaces')
+          if (workspaces !== undefined && typeof workspaces.archiveSession === 'function') {
+            try { await workspaces.archiveSession(sessionId) } catch (error) { console.warn('[session-rewind] archive source session failed:', error) }
+          }
+          // The opened view retains the child on its own after a beat.
+          await sleep(1200)
+          try { reference.release() } catch { /* view owns it now */ }
+          return { ok: true, childId }
         }
-
-        const watch = (sessionId) => {
-          let source
-          try {
-            source = ctx.sessions?.binding?.(sessionId)?.eventSource
-          } catch {
-            source = undefined
-          }
-          if (source === undefined) return
-          let record = watched.get(sessionId)
-          if (record === undefined || record.source !== source) {
-            try { record?.unsubscribe?.() } catch { /* gone with its binding */ }
-            const unsubscribe = source.subscribe(() => { applyRanges(sessionId) })
-            record = { source, unsubscribe }
-            watched.set(sessionId, record)
-            applyRanges(sessionId)
-          }
-        }
-
-        const loadRanges = (sessionId) => {
-          if (rangesBySession.has(sessionId)) {
-            applyRanges(sessionId)
-            return Promise.resolve()
-          }
-          let pending = pendingRanges.get(sessionId)
-          if (pending === undefined) {
-            pending = fetch(
-              resolveRequestUrl('/plugins/session-rewind/edit-resend?sessionId=' + encodeURIComponent(sessionId)),
-              { credentials: 'same-origin' },
-            ).then((response) => (response.ok ? response.json() : null)).then((payload) => {
-              pendingRanges.delete(sessionId)
-              if (payload !== null && payload !== undefined && Array.isArray(payload.ranges)) {
-                rangesBySession.set(sessionId, payload.ranges)
-                watch(sessionId)
-                applyRanges(sessionId)
-              }
-            }).catch(() => { pendingRanges.delete(sessionId) })
-            pendingRanges.set(sessionId, pending)
-          }
-          return pending
-        }
-
-        const trim = (sessionId) => {
-          watch(sessionId)
-          return loadRanges(sessionId)
-        }
-
-        ctx.effect(() => () => {
-          for (const record of watched.values()) {
-            try { record.unsubscribe() } catch { /* already released */ }
-          }
-          watched.clear()
-        }, 'session-rewind: conversation trim subscriptions')
 
         // Read the current text of one durable user message off the live window.
         const originalText = (sessionId, messageId) => {
@@ -442,19 +380,6 @@
           return ''
         }
 
-        // Send the edited text through the ordinary Session prompt path.
-        const resend = (sessionId, text) => {
-          try {
-            const session = ctx.sessions?.binding?.(sessionId)?.session
-            if (session === undefined) {
-              return Promise.resolve({ ok: false, error: { code: 'session-not-found', message: 'session is not retained' } })
-            }
-            return Promise.resolve(session.prompt([{ type: 'text', text }], 'queue'))
-          } catch (error) {
-            return Promise.reject(error)
-          }
-        }
-
         ctx.slots.inject('conversation.chat.user-actions', () => ctx.slots.register(
           {
             name: 'conversation.chat.user-actions',
@@ -462,31 +387,8 @@
             order: 20,
             inject: (sessionId) => ({
               sessionId,
-              trim,
-              resend,
+              forkResend,
               originalText,
-              request: (sid, messageId, text) => fetch(
-                resolveRequestUrl('/plugins/session-rewind/edit-resend'),
-                {
-                  method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
-                  credentials: 'same-origin',
-                  body: JSON.stringify({ sessionId: sid, messageId, text }),
-                },
-              ).then((response) => {
-                if (!response.ok) {
-                  return response.json().catch(() => ({})).then((payload) => {
-                    const error = new Error(payload?.error ?? `resend failed (${response.status})`)
-                    throw error
-                  })
-                }
-                return response.json().then((payload) => {
-                  if (payload !== null && payload !== undefined && Array.isArray(payload.ranges)) {
-                    rangesBySession.set(sid, payload.ranges)
-                  }
-                  return payload
-                })
-              }),
             }),
           },
           EditAndResend,
