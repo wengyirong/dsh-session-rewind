@@ -1,7 +1,7 @@
 {
   "meta": {
-    "title": "Edit and resend a message",
-    "description": "Rewind the current session to before a user message and resend its edited text in place.",
+    "title": "Edit and resend via session branch",
+    "description": "Edit a user message: branch at its previous reply, resend the edited text, and let the branch replace the current session.",
     "detail": "docs/DETAIL.md"
   }
 }
