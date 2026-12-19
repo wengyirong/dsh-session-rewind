@@ -15,7 +15,7 @@
 (function () {
   'use strict'
   window.__ModuleLoader__.load({
-    id: '@local/session-rewind',
+    id: '@wengyirong/dsh-session-rewind',
     factory(require) {
       const React = require('react')
       const ReactDOM = require('react-dom')
