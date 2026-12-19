@@ -1,7 +1,7 @@
 {
   "name": "@wengyirong/dsh-session-rewind",
-  "version": "1.0.0",
-  "description": "In-place edit and resend of a user message in the current DSH session: rewind to before that input and prompt again, without a fork.",
+  "version": "1.1.0",
+  "description": "Edit and resend a user message in a DSH session: branch at its previous reply, send the edited text again, and switch to the branch.",
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -9,21 +9,44 @@
     "url": "git+https://github.com/wengyirong/dsh-session-rewind.git"
   },
   "homepage": "https://github.com/wengyirong/dsh-session-rewind#readme",
-  "keywords": ["dsh-plugin", "deepseek-harness", "rewind", "edit", "resend"],
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "rewind",
+    "edit",
+    "resend",
+    "session",
+    "fork"
+  ],
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
-  "files": ["index.js", "client.js", "cordis.patch.yml", "locale/*.json", "docs", "icon.svg", "README.md", "LICENSE"],
-  "engines": { "dsh": "^0.3.0-rc.4" },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.4"
+  },
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
     }
   }
 }
