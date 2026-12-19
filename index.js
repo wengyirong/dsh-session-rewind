@@ -1,27 +1,24 @@
 /**
- * session-rewind host entry: rewind a live session to just before a chosen
- * user input so the edited text can be sent again in place.
+ * session-rewind host entry: find the fork point for editing a historical
+ * user input.
  *
- * Channel: a POST route on the harness web server. The client plugin calls it
- * with the session id, the durable user message id of the message being
- * edited, and the edited text; the host performs the session mutation itself,
- * then the client sends the edited prompt through the ordinary Session prompt
- * API. Everything after the previous state is discarded: the chosen user
- * message and every node after it are replaced by one rewind marker whose
- * `surfaceOp: { op: 'replace' }` keeps the model-visible surface in the same
- * session (no fork, no new session).
+ * The plugin now builds on the harness's own session-fork capability: the
+ * client asks this route where to branch (`atSeq` = the seq of the previous
+ * assistant reply before the edited input), forks through the ordinary
+ * `sessions.fork` client API, sends the edited text as a new prompt in the
+ * fork child, and then archives the source session so the branch replaces it.
  *
- * The mutation mirrors the compaction body's replacement
- * (`session.append('user/message', ..., { surfaceOp: { op: 'replace', ... } })`).
+ * Route: GET /plugins/session-rewind/fork-point?sessionId=…&messageId=…
+ * returns `{ ok, atSeq, targetSeq }`; nothing is mutated on the host.
  */
 
-import { randomUUID } from 'node:crypto'
-
-const REWIND_MARKER = '（会话已回退到这条用户输入之前；用户修改了输入并重新发送）'
-const REWIND_SOURCE = Object.freeze({ kind: 'session-rewind' })
-const ROUTE_PATH = '/plugins/session-rewind/edit-resend'
+const ROUTE_PATH = '/plugins/session-rewind/fork-point'
 /** Routes registered by earlier iterations of this bundle in this process. */
-const LEGACY_ROUTE_PATHS = ['/plugins/session-rewind/reset', '/plugins/session-rewind/resend']
+const LEGACY_ROUTE_PATHS = [
+  '/plugins/session-rewind/reset',
+  '/plugins/session-rewind/resend',
+  '/plugins/session-rewind/edit-resend',
+]
 
 /** Write a JSON response with an explicit content type and length. */
 function json(res, status, body) {
@@ -64,12 +61,11 @@ function hostnameOfHost(host) {
 }
 
 /**
- * Loopback admission for the resend route. The client plugin calls this route
- * from the harness's own renderer, whose fetch sends no Origin; an explicit
- * Origin is only admitted when it names a loopback authority. A missing or
- * non-loopback Host is refused. This mirrors the harness's own trust layer
- * (the web server binds a loopback address, so a genuine request always lands
- * on one) without copying workbuddy's full trusted-hosts machinery.
+ * Loopback admission for the fork-point route. The client plugin calls this
+ * route from the harness's own renderer, whose fetch sends no Origin; an
+ * explicit Origin is only admitted when it names a loopback authority. A
+ * missing or non-loopback Host is refused. Mirrors the harness's own trust
+ * layer without copying workbuddy's full trusted-hosts machinery.
  */
 function requireLoopback(req, res) {
   const host = req.headers.host
@@ -97,87 +93,54 @@ function requireLoopback(req, res) {
 }
 
 /**
- * Rewind the session to the step before the chosen user input: locate the
- * surface node whose message carries `messageId`, then replace that node and
- * every node after it with a single rewind marker. Returns
- * `{ ok, targetSeq, count }`, where `count` is the number of surface nodes
- * discarded (the chosen input included).
+ * Locate the user input carrying `messageId` in the session log and return the
+ * seq of the assistant reply immediately preceding it — "对应输入的上一个返回".
+ * That reply is the inclusive fork boundary; everything after it (the edited
+ * input, its turn scaffolding and its answer) is left behind in the source.
+ *
+ * When no prior assistant reply exists (the input opens the conversation),
+ * the last event before the input is used instead.
+ *
+ * @returns `{ atSeq, targetSeq }`; throws an Error carrying `.code`.
  */
-function runRewind(agent, messageId) {
-  const session = agent.session
-  const nodes = session.surface.nodes
-  if (nodes.length === 0) {
-    const error = new Error('session has no surface nodes')
-    error.code = 'empty'
-    throw error
-  }
-  // Find the chosen user input by scanning the current surface for the message id.
-  let targetIndex = -1
-  for (let i = 0; i < nodes.length; i++) {
-    const event = session.eventAt(nodes[i])
-    if (event === undefined) continue
-    const message = session.deriveEventMessage(event)
-    if (message !== null && message.id === messageId) {
-      targetIndex = i
+function findForkPoint(session, messageId) {
+  const events = session.snapshotEvents(0, session.seq)
+  let index = -1
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]
+    if (event.type === 'user/message' && event.data?.id === messageId) {
+      index = i
       break
     }
   }
-  if (targetIndex === -1) {
-    const error = new Error('message is outside the current conversation surface')
+  if (index === -1) {
+    const error = new Error('message not found in the session log')
     error.code = 'message-not-found'
     throw error
   }
-  const targetSeq = nodes[targetIndex]
-  const targetEvent = session.eventAt(targetSeq)
-  if (targetEvent === undefined || targetEvent.type !== 'user/message'
-    || targetEvent.data?.source?.kind !== 'user') {
-    const error = new Error('only a user-authored message can be edited and resent')
+  const target = events[index]
+  if (target.data?.source?.kind !== 'user') {
+    const error = new Error('only a user-authored message can be edited')
     error.code = 'not-user-message'
     throw error
   }
-  const tail = nodes[nodes.length - 1]
-  const shadowedSeqs = nodes.slice(targetIndex)
-  // A rewind marker in the shape `createUserMessage` produces, built with the
-  // host-less `node:crypto` UUID so this bundle needs no package dependency:
-  // `dsh-session`'s message validation only requires a nonempty string id, the
-  // `user` role, a `source.kind`, and an array `content`.
-  const marker = {
-    id: randomUUID(),
-    role: 'user',
-    content: [{ type: 'text', text: REWIND_MARKER }],
-    source: REWIND_SOURCE,
+  for (let i = index - 1; i >= 0; i--) {
+    const event = events[i]
+    if (event.type === 'assistant/message' && event.surfaceOp === 'append') {
+      return { atSeq: event.seq, targetSeq: target.seq }
+    }
   }
-  session.append('user/message', marker, {
-    surfaceOp: { op: 'replace', startSeq: targetSeq, endSeq: tail },
-    sourceEventSeqs: [...shadowedSeqs],
-  })
-  return { ok: true, targetSeq, count: shadowedSeqs.length }
-}
-
-/**
- * Every span a rewind marker ever shadowed in this session's durable log, as
- * `[startSeq, markerSeq)`: the client drops these from its own event window so
- * the on-screen transcript matches the model-visible context again.
- */
-function rewindRanges(session) {
-  const events = session.snapshotEvents(0, session.seq)
-  const ranges = []
-  for (const event of events) {
-    if (event.type !== 'user/message') continue
-    const op = event.surfaceOp
-    if (op === undefined || op === null || typeof op !== 'object' || op.op !== 'replace') continue
-    if (event.data?.source?.kind !== 'session-rewind') continue
-    if (typeof op.startSeq !== 'number') continue
-    ranges.push([op.startSeq, event.seq])
+  if (index === 0) {
+    const error = new Error('nothing exists before this message to fork from')
+    error.code = 'fork-unavailable'
+    throw error
   }
-  return ranges
+  return { atSeq: events[index - 1].seq, targetSeq: target.seq }
 }
 
 export function apply(ctx) {
-  // This bundle's route lives on the shared web server. Earlier in-process
-  // iterations of the bundle may still own their routes (they registered
-  // without returning a disposer): release those stale entries so a reload
-  // cleanly swaps to this iteration's single route.
+  // Release routes from earlier in-process iterations of this bundle so a
+  // reload cleanly swaps to this one's single route.
   function releaseLegacyRoutes(webCtx) {
     try {
       const table = webCtx.webServer?.exact
@@ -194,38 +157,22 @@ export function apply(ctx) {
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() => {
       releaseLegacyRoutes(webCtx)
-      // Returning the disposer lets the effect remove the route on reload.
       return webCtx.webServer.register({
         kind: 'exact',
         path: ROUTE_PATH,
         auth: 'anonymous',
         handler: async (req, res) => {
-          if (req.method !== 'POST') {
-            if (req.method === 'GET') {
-              const q = new URL(req.url ?? '/', 'http://localhost').searchParams
-              const agent = ctx.get('agents')?.get(q.get('sessionId') ?? '')
-              if (agent === undefined) {
-                json(res, 404, { error: 'session-not-found' })
-                return
-              }
-              json(res, 200, { ok: true, ranges: rewindRanges(agent.session) })
-              return
-            }
+          if (req.method !== 'GET') {
             json(res, 405, { error: 'method not allowed' })
             return
           }
           if (!requireLoopback(req, res)) return
-          let body
-          try {
-            body = JSON.parse(await readBody(req))
-          } catch {
-            json(res, 400, { error: 'invalid body' })
-            return
-          }
-          const { sessionId, messageId, text } = body ?? {}
-          if (typeof sessionId !== 'string' || typeof messageId !== 'string'
-            || typeof text !== 'string' || text.trim() === '') {
-            json(res, 400, { error: 'sessionId, messageId and text are required' })
+          const query = new URL(req.url ?? '/', 'http://localhost').searchParams
+          const sessionId = query.get('sessionId')
+          const messageId = query.get('messageId')
+          if (typeof sessionId !== 'string' || sessionId === ''
+            || typeof messageId !== 'string' || messageId === '') {
+            json(res, 400, { error: 'sessionId and messageId are required' })
             return
           }
           const agent = ctx.get('agents')?.get(sessionId)
@@ -234,8 +181,8 @@ export function apply(ctx) {
             return
           }
           try {
-            const result = await agent.runMaintenance(async () => runRewind(agent, messageId))
-            json(res, 200, Object.assign({}, result, { ranges: rewindRanges(agent.session) }))
+            const point = findForkPoint(agent.session, messageId)
+            json(res, 200, { ok: true, atSeq: point.atSeq, targetSeq: point.targetSeq })
           } catch (error) {
             const code = error?.code
             if (code === 'message-not-found') {
@@ -246,37 +193,14 @@ export function apply(ctx) {
               json(res, 409, { error: 'not-a-user-message' })
               return
             }
-            if (code === 'empty') {
-              json(res, 409, { error: 'session-is-empty' })
-              return
-            }
-            if (String(error?.message ?? '').includes('already has active work')) {
-              json(res, 409, { error: 'busy' })
+            if (code === 'fork-unavailable') {
+              json(res, 409, { error: 'fork-unavailable' })
               return
             }
             json(res, 500, { error: 'internal' })
           }
         },
       })
-    }, 'session-rewind: register resend route')
-  })
-}
-
-/** Read the full request body as UTF-8 text with a sane size cap. */
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    let size = 0
-    const chunks = []
-    req.on('data', (chunk) => {
-      size += chunk.length
-      if (size > 1_000_000) {
-        reject(new Error('body too large'))
-        req.destroy()
-        return
-      }
-      chunks.push(chunk)
-    })
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-    req.on('error', reject)
+    }, 'session-rewind: fork-point route')
   })
 }
