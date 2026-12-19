@@ -1,8 +1,8 @@
 # dsh-session-rewind
 
-Edit a user message and send it again — **in place**, in the same DeepSeek Harness session.
+Edit a user message and send it again by **branching** the DeepSeek Harness session at that input's previous reply — then the branch replaces the current session.
 
-A pencil action appears on every user message. It opens an editor prefilled with that message; on "重新发送" the session is rewound to the step **before** that user input (the input and everything after it are discarded), then the edited text is sent again as an ordinary prompt and the model answers afresh. No new session, no branch, the same session id.
+A pencil action appears on every user message. It opens an editor prefilled with that message; on “重新发送” the plugin looks up the fork point (the assistant reply just before that input), forks the session there with the built-in `sessions.fork` API, sends the edited text in the new branch through the ordinary prompt path, switches the view to the branch, and archives the source session so the branch takes its place.
 
 ## Requirements
 
@@ -16,25 +16,26 @@ From the DSH plugin market once listed, or directly from this repository:
 dsh plugin add github:wengyirong/dsh-session-rewind
 ```
 
-Or in the Desktop **Plugins** page, choose to add a plugin from a GitHub source / local directory (this repository root).
+Or in the Desktop **Plugins** page, add a plugin from a GitHub source / local directory (this repository root).
 
 ## Usage
 
-1. Hover a user message in the conversation; click the pencil icon in its action row (tooltip: 修改并重发（回退到这条输入之前）).
-2. Edit the text in the "修改并重新发送" dialog. Cancel / Esc / clicking the mask closes it.
-3. Click "重新发送". The transcript is truncated to everything before that input, and the edited input plus its new reply appear in its place.
+1. Hover a user message in the conversation; click the pencil icon in its action row (tooltip: 修改并重发（基于上一个回复创建分支）).
+2. Edit the text in the “修改并重新发送” dialog. Cancel / Esc / clicking the mask closes it.
+3. Click “重新发送”. The view switches to the new branch: inherited history up to the previous reply, the “以上为继承的历史消息” divider, then the edited input and its new reply.
 
 ## How it works
 
-- **Host** (`index.js`): `POST /plugins/session-rewind/edit-resend` runs inside the agent's `runMaintenance`. It locates the user input on the session surface and appends one `user/message` rewind marker with `surfaceOp: { op: 'replace', startSeq: <target node>, endSeq: <last node> }` and `sourceEventSeqs` covering the target and every following node — so the rewind starts at the user input itself, leaving everything before it intact. The durable log is append-only and keeps every original event.
-- **Client** (`client.js`): the dialog collects the edited text; after the host accepts the rewind it submits the text through the public `Session.prompt([{ type: 'text', text }], 'queue')` path, so DSH injects its usual runtime context and starts a new turn. The client also trims the in-memory conversation event window to the spans the host reports (GET the same route with `sessionId`), so the rendered transcript matches the rewound model context; this is re-applied on reload / session switch.
-- Both routes bind to the loopback web server only, with Host/Origin checks.
+- **Host** (`index.js`): `GET /plugins/session-rewind/fork-point?sessionId=…&messageId=…` is a read-only route. It finds the `user/message` carrying `messageId` in the session log and walks back to the nearest earlier `assistant/message` (append) — the previous reply — returning `{ ok, atSeq, targetSeq }`. The route checks Host/Origin on the loopback web server.
+- **Client** (`client.js`): the dialog collects the edited text. On submit it calls the built-in `ctx.sessions.fork({ sessionId, atSeq, increaseTitle: false })` to branch at that reply, retains the branch and sends the edited text with `binding.session.prompt([{ type: 'text', text }], 'queue')` (normal runtime context and a new turn follow), switches the main view with `ctx.uiWorkspace.openSession(childId)`, and archives the source session with `ctx.workspaces.archiveSession(sessionId)` so the branch replaces it in the sidebar.
 
 ## Limitations
 
+- Branching is the built-in fork: the branch is a new Session id. “Replacing the current session” means switching the view to the branch and archiving the source session; the source stays in the archive and can be restored from there.
 - Only **user-authored** messages can be edited; only their **text** blocks are kept and resent (images/attachments on the original message are not carried over).
-- The rewind is irreversible. A message that is no longer on the session surface (e.g. already compacted away) returns `message-not-found`; a busy agent returns `busy` (retry later).
-- View trimming applies in windows that have this plugin's client half loaded; the model context is rewound regardless.
+- The inherited title comes from the last title event before the fork boundary; a title generated after that reply is not part of the branch.
+- An input with no earlier assistant reply (the first input) forks at the event just before the input.
+- If the branch was created but sending failed, the dialog says so; send manually from the new branch's composer.
 - UI strings are Chinese; plugin metadata title/description are localized (zh/en).
 
 ## License
